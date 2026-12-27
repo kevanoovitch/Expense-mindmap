@@ -49,6 +49,13 @@ def load_data(path=DATA_FILE):
                     raise ValueError("A bill has an invalid frequency.")
                 if item.get("due_date"):
                     date.fromisoformat(item["due_date"])
+    parents = data.get("bill_parents", {})
+    if not isinstance(parents, dict) or any(
+        child not in groups["bills"] or not isinstance(parent, str)
+        or parent not in groups["bills"] or parent in parents
+        for child, parent in parents.items()
+    ):
+        raise ValueError("Invalid bill subgroup hierarchy.")
     income = data.get("monthly_income", 0)
     if not isinstance(income, (int, float)) or isinstance(income, bool) or not math.isfinite(income) or income < 0:
         raise ValueError("Monthly income is invalid.")
@@ -95,13 +102,34 @@ def valid_position(point):
             all(type(n) in (float, int) and 0 <= n <= 1 for n in point))
 
 
-def make_map(items, kind, groups):
+def parent_groups(data, kind):
+    return data.get("bill_parents", {}) if kind == "bills" else {}
+
+
+def group_path(name, parents):
+    return f"{parents[name]} → {name}" if name in parents else name
+
+
+def ordered_groups(groups, parents):
+    for group in groups:
+        if group not in parents:
+            yield group
+            yield from (child for child, parent in parents.items() if parent == group)
+
+
+def belongs(item, selected, parents):
+    group = item.get("group", "Ungrouped")
+    return group in selected or parents.get(group) in selected
+
+
+def make_map(items, kind, groups, parents=None):
+    parents = parents or {}
     branches = {name: [] for name in groups}
     direct = []
     for item in items:
         name = item.get("group")
         if name and name != "Ungrouped":
-            branches.setdefault(name, []).append(item)
+            branches[parents.get(name, name)].append(item)
         else:
             direct.append(item)
 
@@ -114,7 +142,8 @@ def make_map(items, kind, groups):
         children = branches[name]
         if children:
             side = min(heights, key=heights.get)
-            span = max(138, len(children) * 78)
+            nested = any(i["group"] in parents for i in children)
+            span = max(138, len(children) * (130 if nested else 78))
             sides[side].append((name, children, heights[side] + span / 2))
             heights[side] += span + 32
 
@@ -123,12 +152,12 @@ def make_map(items, kind, groups):
         sides[side].append((None, [item], heights[side] + 39))
         heights[side] += 110
 
-    def summary(x, y, name, members, color, root=False):
+    def summary(x, y, name, members, color, root=False, parent="root"):
         total = sum(monthly(item, kind) for item in members)
         detail = ("per month" if kind == "bills" else
                   f"+{money(sum(i['contribution'] for i in members))} / month")
         nodes.append(dict(id="root" if root else "group:"+name,
-                          parent=None if root else "root", x=x, y=y,
+                          parent=None if root else parent, x=x, y=y,
                           color=color, radius=65 if root else 57,
                           labels=[name, money(total), detail] if root or kind == "bills"
                           else [name, money(total)],
@@ -140,14 +169,27 @@ def make_map(items, kind, groups):
         for name, children, middle in rows:
             color = groups.get(name, "#A4B3C8")
             center = (heights[side] - 32) / 2 - middle
+            # Keep each subgroup's entries contiguous so its node sits between them.
+            buckets = {}
+            for entry in children:
+                buckets.setdefault(entry.get("group"), []).append(entry)
+            nested = any(key in parents for key in buckets)
             if name:
-                gx, gy = side * 255, center * 0.88
-                summary(gx, gy, name, children, color)
-            for offset, item in enumerate(children):
-                # Bow the outer nodes around their parent in a fan.
+                summary(side * (165 if nested else 255), center * 0.88, name, children, color)
+            rows_for_items = []
+            for group, members in buckets.items():
+                if group in parents:
+                    mid = (len(children) - len(members)) / 2 - len(rows_for_items)
+                    summary(side * 305, center + mid * 130, group, members,
+                            groups[group], parent="group:"+name)
+                rows_for_items.extend(members)
+            for offset, item in enumerate(rows_for_items):
+                group = item.get("group")
                 delta = (len(children) - 1) / 2 - offset
-                y = center + delta * 78
+                y = center + delta * (130 if nested else 78)
                 radius = 438 - 80 * (2 * delta / len(children)) ** 2 if name else 212
+                if nested:
+                    radius = 455 if group in parents else 368
                 x = side * radius
                 value = monthly(item, kind)
                 # Compress the range so smaller bills stay distinct beside large ones.
@@ -156,8 +198,8 @@ def make_map(items, kind, groups):
                 labels = [item["name"]]
                 if kind == "savings" or item["frequency"] != "Monthly":
                     labels.append(amount)
-                nodes.append(dict(id="item:"+item["id"], parent="group:"+name if name else "root",
-                                  x=x, y=y, radius=size/2, color=color, labels=labels,
+                nodes.append(dict(id="item:"+item["id"], parent="group:"+group if group else "root",
+                                  x=x, y=y, radius=size/2, color=groups.get(group, color), labels=labels,
                                   edge=line_label(item, kind), due=item.get("due_date")))
 
     height = max(540, max(heights.values()) + 100)
@@ -167,10 +209,10 @@ def make_map(items, kind, groups):
     return dict(nodes=nodes, height=height)
 
 
-def render_map(items, kind, groups):
+def render_map(items, kind, groups, parents=None):
     path = DATA_FILE.parent / "data" if DATA_FILE == LEGACY_FILE else DATA_FILE.parent
     path = path / f"{kind}-layout.json"
-    model = make_map(items, kind, groups)
+    model = make_map(items, kind, groups, parents)
     try:
         positions = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if not isinstance(positions, dict) or not all(map(valid_position, positions.values())):
@@ -216,8 +258,9 @@ def entry_form(data, kind, item=None):
     key = existing.get("id", "new")
     with st.form(f"{kind}-{key}", clear_on_submit=item is None):
         name = st.text_input("Name", value=existing.get("name", ""))
-        options = ["Ungrouped", *data["groups"][kind]]
-        group = st.selectbox("Group", options, index=options.index(existing.get("group", "Ungrouped")))
+        parents = parent_groups(data, kind)
+        options = ["Ungrouped", *ordered_groups(data["groups"][kind], parents)]
+        group = st.selectbox("Group", options, format_func=lambda g: group_path(g, parents), index=options.index(existing.get("group", "Ungrouped")))
         if kind == "savings":
             balance = st.number_input("Current balance (SEK)", value=float(existing.get("balance", 0)), step=100.0, format="%.2f")
             contribution = st.number_input("Planned monthly contribution (SEK)", value=float(existing.get("contribution", 0)), step=100.0, format="%.2f")
@@ -241,17 +284,31 @@ def entry_form(data, kind, item=None):
 
 def manage_groups(data, kind):
     groups = data["groups"][kind]
+    parents = parent_groups(data, kind)
     with st.expander("Manage groups"):
         current = st.selectbox("Edit group", ["Create group", *groups], key=f"edit-{kind}")
         creating = current == "Create group"
+        has_children = current in parents.values()
         with st.form(f"group-{kind}-{current}", clear_on_submit=creating):
             name = st.text_input("Group name", "" if creating else current).strip()
+            parent = None
+            if kind == "bills":
+                choices = [None, *(g for g in groups if g != current and g not in parents)]
+                parent = st.selectbox("Parent group", choices, index=choices.index(parents.get(current)),
+                                      format_func=lambda g: g or "Top level", disabled=has_children,
+                                      help="Choose Essential to put a company under Essential. Groups with subgroups stay at the top level.")
             color = st.color_picker("Map color", groups.get(current, "#86A6EF"))
             if st.form_submit_button("Add group" if creating else "Save group"):
                 taken = {g.casefold() for g in groups if g != current}
                 if not name or name.casefold() in taken | {"ungrouped", "create group"}:
                     st.error("Choose a unique name. Ungrouped and Create group are reserved.")
                 else:
+                    if kind == "bills":
+                        links = {child: name if owner == current else owner
+                                 for child, owner in parents.items() if child != current}
+                        if parent:
+                            links[name] = parent
+                        data["bill_parents"] = links
                     if creating:
                         groups[name] = color
                     else:
@@ -263,27 +320,39 @@ def manage_groups(data, kind):
                             if item.get("group") == current:
                                 item["group"] = name
                     persist(data)
-        if not creating:
-            confirm = st.checkbox("Move entries to Ungrouped and delete this group",
+        if has_children:
+            st.caption("Move or delete this group’s subgroups before deleting it.")
+        elif not creating:
+            destination = parents.get(current, "Ungrouped")
+            confirm = st.checkbox(f"Move entries to {destination} and delete this group",
                                   key=f"confirm-{kind}-{current}")
             if st.button("Delete group", disabled=not confirm, key=f"remove-{kind}-{current}"):
                 del groups[current]
                 for item in data[kind]:
                     if item.get("group") == current:
-                        del item["group"]
+                        if current in parents:
+                            item["group"] = parents[current]
+                        else:
+                            del item["group"]
+                parents.pop(current, None)
                 persist(data)
 
 
 def group_summary(data, kind):
     groups = data["groups"][kind]
-    totals = dict.fromkeys(groups, 0)
+    parents = parent_groups(data, kind)
+    totals = dict.fromkeys(ordered_groups(groups, parents), 0)
     for item in data[kind]:
         group = item.get("group", "Ungrouped")
-        totals[group] = totals.get(group, 0) + monthly(item, kind)
+        value = monthly(item, kind)
+        totals[group] = totals.get(group, 0) + value
+        if group in parents:
+            totals[parents[group]] += value
     for group, total in totals.items():
         color = groups.get(group, "#B2BDCF")
         suffix = " / month" if kind == "bills" else " saved"
-        st.markdown(f'<span style="color:{color}">●</span> {escape(group)} · {money(total)}{suffix}',
+        indent = "&emsp;↳ " if group in parents else ""
+        st.markdown(f'{indent}<span style="color:{color}">●</span> {escape(group)} · {money(total)}{suffix}',
                     unsafe_allow_html=True)
 
 
@@ -291,18 +360,20 @@ def render_tab(data, kind):
     items = data[kind]
     groups = data["groups"][kind]
     manage_groups(data, kind)
+    parents = parent_groups(data, kind)
     visible = items
     if groups and items:
         group_summary(data, kind)
         filter_key = f"filter-{kind}"
         if any(g not in groups and g != "Ungrouped" for g in st.session_state.get(filter_key, [])):
             del st.session_state[filter_key]
-        selected = st.multiselect("Filter map and entries by group", [*groups, "Ungrouped"],
+        selected = st.multiselect("Filter map and entries by group", [*ordered_groups(groups, parents), "Ungrouped"],
+                                  format_func=lambda g: group_path(g, parents),
                                   placeholder="All groups", key=filter_key)
         if selected:
-            visible = [i for i in items if i.get("group", "Ungrouped") in selected]
+            visible = [i for i in items if belongs(i, selected, parents)]
     if visible:
-        render_map(visible, kind, groups)
+        render_map(visible, kind, groups, parents)
     elif items:
         st.info("No entries in the selected groups. Clear the filter to see all entries.")
     else:
@@ -312,7 +383,7 @@ def render_tab(data, kind):
         entry_form(data, kind)
     for item in visible:
         description = f'{money(monthly(item, kind))}' + (" / month" if kind == "bills" else f' · +{money(item["contribution"])} / month')
-        with st.expander(f'{item["name"]} — {description} · {item.get("group", "Ungrouped")}'):
+        with st.expander(f'{item["name"]} — {description} · {group_path(item.get("group", "Ungrouped"), parents)}'):
             if kind == "bills":
                 st.write(f'Payment: {line_label(item, kind)}' + (f' · Next due: {item["due_date"]}' if item.get("due_date") else ""))
             entry_form(data, kind, item)

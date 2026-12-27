@@ -79,3 +79,15 @@ The Pi dashboard uses HTTPS port 9443 for this app. If the existing service
 responds at http://127.0.0.1:8501/_stcore/health and port 9443 is unused in
 `sudo tailscale serve status`, run
 `sudo tailscale serve --bg --https=9443 http://127.0.0.1:8501` on the Pi.
+
+## Bill subgroups
+
+In Bills & Subscriptions, open Manage groups, choose Create group, enter the
+company name and select a parent such as Essential. Assign each product to
+Essential → Synsam in its entry form. The company appears on the map once
+it has an entry. Each subtotal includes its children. Selecting both a parent
+and its subgroup in the filter counts each bill once.
+
+Bills support one level of subgroups. Deleting a subgroup moves its bills to
+the parent. Move or delete subgroups before removing a parent. Existing saved
+positions still apply, so drag bubbles to adjust the layout if needed.
