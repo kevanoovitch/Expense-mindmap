@@ -91,3 +91,17 @@ and its subgroup in the filter counts each bill once.
 Bills support one level of subgroups. Deleting a subgroup moves its bills to
 the parent. Move or delete subgroups before removing a parent. Existing saved
 positions still apply, so drag bubbles to adjust the layout if needed.
+
+## Backup and recovery
+
+The pi-infrastructure installer schedules scripts/backup.py. To test locally,
+choose a new archive filename and a new destination directory.
+
+```sh
+python3 scripts/backup.py backup /tmp/expense-test.zip --source data
+python3 scripts/backup.py verify /tmp/expense-test.zip
+python3 scripts/backup.py restore /tmp/expense-test.zip --source /tmp/expense-restore
+```
+
+The archive contains the main JSON and any saved layouts. Restore as the app's
+file owner. Verify the recovered files before switching data directories.
