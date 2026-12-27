@@ -9,10 +9,12 @@ import uuid
 from datetime import date
 from pathlib import Path
 
-import plotly.graph_objects as go
 import streamlit as st
 
-DATA_FILE = Path(__file__).with_name("savings-and-bills.json")
+LEGACY_FILE = Path(__file__).with_name("savings-and-bills.json")
+DATA_FILE = LEGACY_FILE.parent / "data" / LEGACY_FILE.name
+if LEGACY_FILE.exists() and not DATA_FILE.exists():
+    DATA_FILE = LEGACY_FILE
 FREQUENCIES = {"Monthly": 1, "Quarterly": 3, "Annually": 12}
 
 
@@ -54,6 +56,7 @@ def load_data(path=DATA_FILE):
 
 
 def save_data(data, path=DATA_FILE):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp_name = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as file:
@@ -82,6 +85,16 @@ def line_label(item, kind):
     return f'{money(item["amount"])} / { {"Monthly": "month", "Quarterly": "quarter", "Annually": "year"}[item["frequency"]] }'
 
 
+bubble_map = st.components.v2.component(
+    "expense_bubbles", js=Path(__file__).with_name("bubbles.js").read_text(encoding="utf-8")
+)
+
+
+def valid_position(point):
+    return (isinstance(point, list) and len(point) == 2 and
+            all(type(n) in (float, int) and 0 <= n <= 1 for n in point))
+
+
 def make_map(items, kind, groups):
     branches = {name: [] for name in groups}
     direct = []
@@ -92,7 +105,7 @@ def make_map(items, kind, groups):
         else:
             direct.append(item)
 
-    fig = go.Figure()
+    nodes = []
     peak = max((monthly(item, kind) for item in items), default=0)
     # Balance whole branches across the center, keeping siblings on one side.
     sides = {1: [], -1: []}
@@ -110,28 +123,16 @@ def make_map(items, kind, groups):
         sides[side].append((None, [item], heights[side] + 39))
         heights[side] += 110
 
-    def connect(x, y, end_x, end_y, color):
-        # Draw through the centers so the opaque circles mask the ends at any scale.
-        rgb = bytes.fromhex(color[1:])
-        stroke = color if sum(rgb) < 630 else "#64748B"
-        fig.add_trace(go.Scatter(
-            x=[x, end_x], y=[y, end_y], mode="lines",
-            line=dict(color=stroke, width=3), hoverinfo="skip", showlegend=False,
-        ))
-
     def summary(x, y, name, members, color, root=False):
         total = sum(monthly(item, kind) for item in members)
         detail = ("per month" if kind == "bills" else
                   f"+{money(sum(i['contribution'] for i in members))} / month")
-        label = escape(name if len(name) <= 18 else name[:17] + "…")
-        fig.add_trace(go.Scatter(
-            x=[x], y=[y], mode="markers+text", showlegend=False,
-            marker=dict(size=114 if root else 100, color=color if root else "white",
-                        line=dict(color=color, width=3)),
-            text=[f"<b>{label}</b><br>{money(total)}<br>{detail}"],
-            textfont=dict(size=11, color="white" if root else "#243653"),
-            hovertemplate=escape(name) + "<extra></extra>",
-        ))
+        nodes.append(dict(id="root" if root else "group:"+name,
+                          parent=None if root else "root", x=x, y=y,
+                          color=color, radius=65 if root else 57,
+                          labels=[name, money(total), detail] if root or kind == "bills"
+                          else [name, money(total)],
+                          edge=detail if not root and kind == "savings" else None))
 
     summary(0, 0, "Total saved" if kind == "savings" else "Monthly bills",
             items, "#243653", root=True)
@@ -139,10 +140,8 @@ def make_map(items, kind, groups):
         for name, children, middle in rows:
             color = groups.get(name, "#A4B3C8")
             center = (heights[side] - 32) / 2 - middle
-            gx = gy = 0
             if name:
                 gx, gy = side * 255, center * 0.88
-                connect(0, 0, gx, gy, color)
                 summary(gx, gy, name, children, color)
             for offset, item in enumerate(children):
                 # Bow the outer nodes around their parent in a fan.
@@ -150,44 +149,57 @@ def make_map(items, kind, groups):
                 y = center + delta * 78
                 radius = 438 - 80 * (2 * delta / len(children)) ** 2 if name else 212
                 x = side * radius
-                connect(gx, gy, x, y, color)
                 value = monthly(item, kind)
                 # Compress the range so smaller bills stay distinct beside large ones.
                 size = max(14, 72 * (value / peak) ** 0.35) if peak else 14
-                title = escape(item["name"])
                 amount = money(value) + (" / month" if kind == "bills" else "")
-                detail = escape(line_label(item, kind))
-                due = f'<br>Next due: {item["due_date"]}' if item.get("due_date") else ""
-                fig.add_trace(go.Scatter(
-                    x=[x], y=[y], mode="markers", cliponaxis=False,
-                    marker=dict(size=size, color=color, line=dict(color="white", width=2)),
-                    hovertemplate=f"{escape(name or 'Ungrouped')}<br><b>{title}</b><br>{amount}<br>{detail}{due}<extra></extra>",
-                    showlegend=False,
-                ))
-                caption = "" if kind == "bills" and item["frequency"] == "Monthly" else f"<br>{detail}"
-                short = escape(item["name"][:27] + "…") if len(item["name"]) > 28 else title
-                anchor = "left" if side == 1 else "right"
-                fig.add_annotation(x=x, y=y, xshift=side * (size / 2 + 7),
-                                   xanchor=anchor, align=anchor,
-                                   showarrow=False, text=f"<b>{short}</b><br>{amount}{caption}",
-                                   hovertext=f"{title}{due}", font=dict(size=11, color="#243653"))
+                labels = [item["name"]]
+                if kind == "savings" or item["frequency"] != "Monthly":
+                    labels.append(amount)
+                nodes.append(dict(id="item:"+item["id"], parent="group:"+name if name else "root",
+                                  x=x, y=y, radius=size/2, color=color, labels=labels,
+                                  edge=line_label(item, kind), due=item.get("due_date")))
 
-    # Keep every connector behind both endpoint markers.
-    fig.data = sorted(fig.data, key=lambda trace: trace.mode != "lines")
-    height = max(540, max(heights.values()))
-    # Reserve label space only on sides that need it.
-    def extent(rows):
-        if not rows:
-            return 100
-        return 476 if any(name for name, _, _ in rows) else 250
+    height = max(540, max(heights.values()) + 100)
+    for node in nodes:
+        node["x"] = 0.5 + node["x"]/1320
+        node["y"] = 0.5 - node["y"]/height
+    return dict(nodes=nodes, height=height)
 
-    fig.update_layout(
-        height=height, margin=dict(l=92 if sides[-1] else 0, r=148 if sides[1] else 0, t=0, b=0),
-        plot_bgcolor="#f7f9fc", paper_bgcolor="#f7f9fc",
-        xaxis=dict(visible=False, range=[-extent(sides[-1]), extent(sides[1])], fixedrange=True),
-        yaxis=dict(visible=False, range=[-height / 2, height / 2], fixedrange=True),
-    )
-    return fig
+
+def render_map(items, kind, groups):
+    path = DATA_FILE.parent / "data" if DATA_FILE == LEGACY_FILE else DATA_FILE.parent
+    path = path / f"{kind}-layout.json"
+    model = make_map(items, kind, groups)
+    try:
+        positions = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(positions, dict) or not all(map(valid_position, positions.values())):
+            raise ValueError("Invalid positions")
+    except (OSError, ValueError):
+        st.warning("Cannot read the saved layout. Reset layout to enable saving again.")
+        positions = None
+    if st.button("Reset layout", key=f"reset-{kind}", disabled=positions == {}):
+        try:
+            path.unlink(missing_ok=True)
+            positions = {}
+        except OSError as exc:
+            st.error(f"Could not reset layout: {exc}")
+    for node in model["nodes"]:
+        if positions and node["id"] in positions:
+            node["x"], node["y"] = positions[node["id"]]
+    result = bubble_map(key=f"map-{kind}", data=model, on_move_change=lambda: None)
+    move = result.move
+    if (positions is not None and isinstance(move, dict)
+            and move.get("id") in [n["id"] for n in model["nodes"]]
+            and valid_position(move.get("point"))
+            and positions.get(move["id"]) != move["point"]):
+        positions[move["id"]] = move["point"]
+        try:
+            save_data(positions, path)
+        except OSError as exc:
+            st.error(f"Could not save layout: {exc}")
+        else:
+            st.rerun()
 
 
 def persist(data):
@@ -290,17 +302,7 @@ def render_tab(data, kind):
         if selected:
             visible = [i for i in items if i.get("group", "Ungrouped") in selected]
     if visible:
-        figure = make_map(visible, kind, groups)
-        # Plotly markers use pixels. Keep their centers separated on narrow screens.
-        left, right = figure.layout.xaxis.range
-        max_width = max(700, int(right - left + figure.layout.margin.l + figure.layout.margin.r))
-        with st.container(key=f"{kind}_map", horizontal_alignment="center"):
-            st.html(f"""<style>
-                .st-key-{kind}_map {{ overflow-x: auto }}
-                .st-key-{kind}_canvas {{ min-width: 700px }}
-            </style>""")
-            with st.container(key=f"{kind}_canvas", width=max_width):
-                st.plotly_chart(figure, width="stretch", config={"displayModeBar": False})
+        render_map(visible, kind, groups)
     elif items:
         st.info("No entries in the selected groups. Clear the filter to see all entries.")
     else:

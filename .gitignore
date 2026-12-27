@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 savings-and-bills.json
 .savings-and-bills.json.*.tmp
+
+/data/
+/backups/
+.env
