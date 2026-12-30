@@ -14,7 +14,11 @@ uv run --with-requirements requirements.txt streamlit run app.py
 
 `uv` installs the dependencies into an isolated environment automatically. The first run needs internet access. Alternatively, create a Python virtual environment, install `requirements.txt` with pip, and run `streamlit run app.py`.
 
-Add and edit entries below each map. Bills can be monthly, quarterly, or annual; the map compares their monthly equivalents. Confirm deletion using the checkbox before deleting an entry.
+Add and edit entries below each map. Bills can be monthly, quarterly, every 6 months, or annual; the map compares their monthly equivalents. Confirm deletion using the checkbox before deleting an entry.
+Choose or type an optional account on any savings entry or bill. Overview groups monthly contributions and bills by account, with expandable details. Entries without an account appear under Unassigned.
+
+Select **Exclude from monthly budget** for bills you pay separately. They remain on the map and appear under Excluded expenses in Overview. They never reduce Remaining, even in the due month.
+
 
 Data is stored in `data/savings-and-bills.json` on the machine running Streamlit. Back up this file to keep your data. Writes replace the file atomically, and an unreadable file is left untouched for recovery. This app is intended for local, single-user use. It does not provide authentication or synchronization.
 

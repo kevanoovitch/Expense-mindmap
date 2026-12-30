@@ -15,7 +15,7 @@ LEGACY_FILE = Path(__file__).with_name("savings-and-bills.json")
 DATA_FILE = LEGACY_FILE.parent / "data" / LEGACY_FILE.name
 if LEGACY_FILE.exists() and not DATA_FILE.exists():
     DATA_FILE = LEGACY_FILE
-FREQUENCIES = {"Monthly": 1, "Quarterly": 3, "Annually": 12}
+FREQUENCIES = {"Monthly": 1, "Quarterly": 3, "Every 6 months": 6, "Annually": 12}
 
 
 def load_data(path=DATA_FILE):
@@ -41,6 +41,10 @@ def load_data(path=DATA_FILE):
                 raise ValueError("An entry has an invalid ID or name.")
             if "group" in item and item["group"] not in groups[key]:
                 raise ValueError("Unknown group.")
+            if not isinstance(item.get("account", ""), str):
+                raise ValueError("Invalid account name.")
+            if not isinstance(item.get("excluded", False), bool):
+                raise ValueError("Invalid budget exclusion.")
             fields = ("balance", "contribution") if key == "savings" else ("amount",)
             if any(not isinstance(item.get(field), (int, float)) or isinstance(item[field], bool) or not math.isfinite(item[field]) or item[field] < 0 for field in fields):
                 raise ValueError("An entry has an invalid amount.")
@@ -89,7 +93,7 @@ def monthly(item, kind):
 def line_label(item, kind):
     if kind == "savings":
         return f'+{money(item["contribution"])} / month'
-    return f'{money(item["amount"])} / { {"Monthly": "month", "Quarterly": "quarter", "Annually": "year"}[item["frequency"]] }'
+    return f'{money(item["amount"])} / { {"Monthly": "month", "Quarterly": "quarter", "Every 6 months": "6 months", "Annually": "year"}[item["frequency"]] }'
 
 
 bubble_map = st.components.v2.component(
@@ -261,12 +265,19 @@ def entry_form(data, kind, item=None):
         parents = parent_groups(data, kind)
         options = ["Ungrouped", *ordered_groups(data["groups"][kind], parents)]
         group = st.selectbox("Group", options, format_func=lambda g: group_path(g, parents), index=options.index(existing.get("group", "Ungrouped")))
+        accounts = sorted({entry["account"] for category in ("savings", "bills")
+                           for entry in data[category] if entry.get("account")}, key=str.casefold)
+        account = st.selectbox("Account", accounts, accept_new_options=True,
+                               placeholder="Choose or type an account",
+                               index=accounts.index(existing["account"]) if existing.get("account") else None)
         if kind == "savings":
             balance = st.number_input("Current balance (SEK)", value=float(existing.get("balance", 0)), step=100.0, format="%.2f")
             contribution = st.number_input("Planned monthly contribution (SEK)", value=float(existing.get("contribution", 0)), step=100.0, format="%.2f")
         else:
             amount = st.number_input("Amount per payment (SEK)", value=float(existing.get("amount", 0)), step=100.0, format="%.2f")
             frequency = st.selectbox("Billing frequency", list(FREQUENCIES), index=list(FREQUENCIES).index(existing.get("frequency", "Monthly")))
+            excluded = st.checkbox("Exclude from monthly budget", value=existing.get("excluded", False),
+                                   help="Keep this bill on the map and list it separately in Overview.")
             has_due = st.checkbox("Add a next due date", value=bool(existing.get("due_date")))
             due = st.date_input("Next due date", value=date.fromisoformat(existing["due_date"]) if existing.get("due_date") else date.today()) if has_due else None
         if st.form_submit_button("Save changes" if item else "Add entry", type="primary"):
@@ -275,6 +286,10 @@ def entry_form(data, kind, item=None):
                 st.error("Enter a name and nonnegative amounts.")
             else:
                 updated = {"id": existing.get("id", str(uuid.uuid4())), "name": name.strip()}
+                if account and account.strip():
+                    updated["account"] = account.strip()
+                if kind == "bills":
+                    updated["excluded"] = excluded
                 if group != "Ungrouped":
                     updated["group"] = group
                 updated.update({"balance": balance, "contribution": contribution} if kind == "savings" else {"amount": amount, "frequency": frequency, "due_date": due.isoformat() if due else None})
@@ -383,6 +398,10 @@ def render_tab(data, kind):
         entry_form(data, kind)
     for item in visible:
         description = f'{money(monthly(item, kind))}' + (" / month" if kind == "bills" else f' · +{money(item["contribution"])} / month')
+        if item.get("account"):
+            description += f' · {item["account"]}'
+        if item.get("excluded"):
+            description += " · Excluded from budget"
         with st.expander(f'{item["name"]} — {description} · {group_path(item.get("group", "Ungrouped"), parents)}'):
             if kind == "bills":
                 st.write(f'Payment: {line_label(item, kind)}' + (f' · Next due: {item["due_date"]}' if item.get("due_date") else ""))
@@ -390,6 +409,43 @@ def render_tab(data, kind):
             confirm = st.checkbox("Confirm deletion", key=f'delete-confirm-{kind}-{item["id"]}')
             if st.button("Delete entry", key=f'delete-{kind}-{item["id"]}', disabled=not confirm):
                 persist({**data, kind: [entry for entry in items if entry["id"] != item["id"]]})
+
+
+def account_breakdown(savings, bills):
+    accounts = {}
+    for kind, entries in (("bills", bills), ("savings", savings)):
+        for item in entries:
+            name = item.get("account") or "Unassigned"
+            row = accounts.setdefault(name, {"bills": 0, "savings": 0, "details": []})
+            value = monthly(item, kind) if kind == "bills" else item["contribution"]
+            row[kind] += value
+            row["details"].append({"Entry": item["name"], "Type": "Bill" if kind == "bills" else "Savings",
+                                   "Per month": money(value)})
+    return accounts
+
+
+def show_accounts(accounts, costs, saving):
+    st.subheader("Account breakdown")
+    def summary(name, bills, savings):
+        return {"Account": name, "Monthly bills": money(bills), "Monthly savings": money(savings),
+                "Total needed": money(bills + savings)}
+
+    rows = [summary(name, row["bills"], row["savings"]) for name, row in accounts.items()]
+    st.table([*rows, summary("Total", costs, saving)], hide_index=True)
+    for name, row in accounts.items():
+        with st.expander(f'{name} — {money(row["bills"] + row["savings"])} / month'):
+            st.table(row["details"], hide_index=True)
+
+
+def show_excluded(excluded):
+    st.subheader("Excluded expenses")
+    st.caption("For reference only. These bills do not reduce your remaining budget.")
+    rows = [{"Expense": bill["name"], "Account": bill.get("account") or "Unassigned",
+             "Payment": line_label(bill, "bills"), "Monthly equivalent": money(monthly(bill, "bills"))}
+            for bill in excluded]
+    total = sum(monthly(bill, "bills") for bill in excluded)
+    rows.append({"Expense": "Total", "Account": "", "Payment": "", "Monthly equivalent": money(total)})
+    st.table(rows, hide_index=True)
 
 
 def main():
@@ -414,7 +470,9 @@ def main():
                     persist({**data, "monthly_income": income})
         income = data.get("monthly_income", 0)
         saving = sum(item["contribution"] for item in data["savings"])
-        costs = sum(monthly(item, "bills") for item in data["bills"])
+        included = [bill for bill in data["bills"] if not bill.get("excluded")]
+        excluded = [bill for bill in data["bills"] if bill.get("excluded")]
+        costs = sum(monthly(item, "bills") for item in included)
         remaining = income - saving - costs
         cols = st.columns(4)
         cols[0].metric("Take-home pay", money(income))
@@ -428,9 +486,14 @@ def main():
         else:
             st.info("Enter your monthly take-home pay to see how much remains after savings and recurring bills.")
 
-        if data["bills"] and data["groups"]["bills"]:
+        accounts = account_breakdown(data["savings"], included)
+        if accounts:
+            show_accounts(accounts, costs, saving)
+        if excluded:
+            show_excluded(excluded)
+        if included and data["groups"]["bills"]:
             st.subheader("Monthly bills by group")
-            group_summary(data, "bills")
+            group_summary({**data, "bills": included}, "bills")
 
     with savings:
         render_tab(data, "savings")
